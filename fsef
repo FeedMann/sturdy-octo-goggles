@@ -1,0 +1,486 @@
+VBTESX Studio is a native C++ desktop tool (SDL2/OpenGL) built around a custom file format, .vbtesx. It's a format for morph targets (blend shapes: sliders that move vertices), not for skeletal animation.
+
+What you described is partly right and partly not:
+
+You expected	What's actually there
+Own format	Yes. .vbtesx is a chunked binary format, a redesign of an older VBMOD4 format.
+Tangents	Yes, optional. Base vertices can carry a tangent (xyz plus handedness), and morph tangent and UV deltas go in an optional TANV chunk. docs/FORMAT.md doesn't describe this. It's only in the code and README, so the doc is out of date.
+Animations	No. The README says directly that v1 has no ANIM chunk and no animation playback.
+"Deformation keys"	Yes. These are the morph targets, stored as per-vertex deltas.
+Baking	Yes, and this is the main idea.
+The format, briefly
+MESH is the static base geometry (position, normal, UV, 4 joint indices, 4 weights, optional tangent) plus the joint list with bind and inverse-bind matrices. It's uploaded once.
+FLXV stores the morph deltas per vertex (CSR layout), 16 bytes each as int16. Vertex v has one contiguous run of its own deltas, so the vertex shader can read them directly and the GPU applies the morph with no re-uploading.
+RULE holds controllers (sliders) and small bytecode programs that turn slider values into target weights.
+The baking idea
+
+Targets are split into two kinds:
+
+Shape targets change rarely (weight, muscle, shoulder width). They are baked into the base mesh once per body, then stripped.
+Flex targets change every frame (blink, smile, jaw). They stay live on the GPU.
+
+Baking is baked_position = base + Σ weight × delta. Skin weights are untouched, so skinning still works afterwards. A baked body is cached, so two NPCs with the same body share one vertex buffer. A .vbchar preset (a few hundred bytes of JSON) stores each character's slider values.
+
+The importer also has a --poses option. It samples glTF animation clips into "pose" shape targets, which you can then dial with a slider or bake. That's the closest thing it has to animation: frozen poses, not playback.
+
+
+Yes, it's possible with current technology. Games already do it: Skyrim body sliders with jiggle physics, Sims body sliders, and Blender shape keys with spring bones all use this approach. It also doesn't explode if the order of operations is right.
+
+The pipeline
+1. MORPH (shape sliders)    base + Σ weight × delta      → "gain weight" changes the rest shape
+2. SKIN (animation)         bones move the morphed mesh
+3. JIGGLE (physics)         belly bones are springs, written into the skeleton before skinning
+
+Each layer does its own job:
+
+Morph decides how big the belly is at rest. It's slow-changing, like the Shape targets in VBTESX.
+Skeleton handles walking, sitting and so on.
+Jiggle bones handle the wobble and squash on top.
+
+Morphing happens first, on the vertices. Skinning and physics then work on the already-grown body.
+
+Why it would explode, and how to prevent it
+Cause	Fix
+The morph moves vertices but the belly bone pivot stays at the old spot. Squash then scales around the wrong point and the skin shears.	When the shape changes, move the belly bones' bind position and inverse-bind matrix too, to the center of the new belly. The VBTESX docs say a bake never touches joints, so this step would have to be added.
+Spring and collision values tuned for a small belly are wrong for a big one.	Scale them with size: the ellipsoid limit and capsule contact grow with it, and stiffness drops (heavier flesh moves slower). Derive them from the slider instead of hard-coding.
+Large deltas stretch the triangles.	Keep the morph range sensible, and use smooth weights and clamped squash (the toy already caps depth at 0.6).
+The spring blows up when the belly gets big.	The toy's implicit Euler solver is stable at any stiffness, which is why it can't explode.
+Normals look wrong when the belly scales.	Fine up to about 30% squash. Beyond that, upload the inverse-transpose matrix.
+
+Fiona's belly bones are already symmetric pairs, with weights concentrated at the front, so she is set up for this.
+
+
+Quick status: I've read the format, bake, pipeline and shader code. I'm checking the chunk reader and writer next, so the code I propose matches how your files are actually read and written.
+
+I haven't compiled any of this, so treat the code as a design sketch written against your real structures and signatures. Reading the source turned up three gaps that decide what has to change.
+
+What your code does today
+Finding	Where	Consequence
+The shader doesn't skin. It declares a_joints but never uses it, and there is no weights attribute.	kMorphVS in Viewport.cpp	Nothing can move a bone yet.
+a_joints is uvec2 and read with glVertexAttribIPointer(3, 2, …).	both VAO setups	It only reads 2 of the 4 joint indices, so it's an existing bug for any skinning.
+bakeToModel copies joints unchanged, and the file comment says "the bind pose is unchanged".	vbtesx_bake.cpp	After a belly-grow bake the pivots stay at the old belly center. This is the explosion cause I mentioned.
+ShapeBakeCache::Entry stores only bakedRestVertices.	vbtesx.hpp	Two NPCs share a vertex buffer, but the pivots would differ per body.
+
+Everything below follows from these.
+
+1. Format: a new JIGL chunk (additive, no version bump)
+
+Unknown chunks are skipped by the reader (default: break;), so old tools still open the file. The tangent feature went into MESH with a retry-with-wide-stride hack, and I'd avoid repeating that.
+
+vbtesx.hpp: add
+
+cpp
+constexpr std::uint32_t kChunkJIGL = MakeFourCC('J','I','G','L');
+
+struct JiggleBone {
+    std::string  name;
+    std::int16_t joint  = -1;      // simulated joint (belly_mid_r ...)
+    std::int16_t anchor = -1;      // joint whose frame the spring lives in (spine)
+    float stiffness = 100.f, damping = 8.f;
+    float limit[3]      {4.f, 5.f, 6.f};   // ellipsoid half-extents in anchor frame
+    float flexOffset[3] {0.f, 0.f, 0.f};   // pushed out as hips fold (sit)
+    float squash = 0.6f;
+    float sizeStiffMul = 0.6f;     // multiplier at size = 1 (heavier = slower)
+    float sizeLimitMul = 1.8f;     // allowed travel grows with the belly
+};
+struct JiggleCapsule {              // collider attached to a joint, joint-local
+    std::int16_t joint = -1;
+    float a[3]{}, b[3]{};
+    float radius = 5.8f;
+};
+struct JiggleSetup {
+    std::int32_t sizeTarget = -1;   // Shape target that drives "size" (belly_grow)
+    float gravity = 15.f, particleRadius = 4.5f;
+    std::vector<JiggleBone>    bones;
+    std::vector<JiggleCapsule> capsules;
+};
+
+In class Model, next to the RULE data, add JiggleSetup jiggle;. Add kChunkJIGL to ChunkStats too.
+
+vbtesx_io.cpp: dispatch. Swap this:
+
+cpp
+        case kChunkAUTH:
+
+for this:
+
+cpp
+        case kChunkJIGL:
+            if (!ReadJiglChunk(chunk, *this, error)) return false;
+            break;
+        case kChunkAUTH:
+
+and in save(), before the AUTH block:
+
+cpp
+    if (!jiggle.bones.empty()) {
+        Writer jigl;
+        WriteJiglChunk(jigl, *this);
+        emit(kChunkJIGL, jigl);
+    }
+
+ReadJiglChunk and WriteJiglChunk are plain field-by-field read and write, using the same Reader and Writer helpers as ReadFlxtChunk. Also extend validate() to check that joint, anchor, sizeTarget and capsule joint indices are in range.
+
+Effect: about 0.5 KB per model. Old readers ignore it, and modelHash is unchanged if you leave jiggle out of computeModelHash().
+
+2. Pivots follow the morph (the anti-explosion fix)
+
+For a jiggle bone, the pivot should sit at the weighted center of the flesh it controls. No new authored data is needed.
+
+vbtesx_bake.cpp: add to Model
+
+cpp
+void Model::retargetJigglePivots(const std::vector<BaseVertex>& morphed)
+{
+    for (const JiggleBone& jb : jiggle.bones)
+    {
+        if (jb.joint < 0 || jb.joint >= (int)joints.size()) continue;
+        double acc[3] = {0,0,0}, wsum = 0;
+        for (const BaseVertex& v : morphed)
+            for (int k = 0; k < 4; ++k)
+                if (v.joints[k] == jb.joint && v.weights[k] > 0.f)
+                {
+                    for (int a = 0; a < 3; ++a) acc[a] += v.weights[k] * v.position[a];
+                    wsum += v.weights[k];
+                }
+        if (wsum < 1e-6) continue;
+
+        float* b = joints[jb.joint].bindPose;          // 3x4 row-major
+        b[3] = float(acc[0]/wsum); b[7] = float(acc[1]/wsum); b[11] = float(acc[2]/wsum);
+
+        float* iv = joints[jb.joint].inverseBind;      // rigid inverse: R^T, -R^T t
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) iv[r*4+c] = b[c*4+r];
+            iv[r*4+3] = -(iv[r*4]*b[3] + iv[r*4+1]*b[7] + iv[r*4+2]*b[11]);
+        }
+    }
+}
+
+Moving a pivot while changing its inverse bind keeps palette = final × invBind equal to identity at rest, so the rest pose doesn't change. Only squash and rotation now scale around the new center. Fiona's belly bones have rotated bind poses, which is why the code keeps the rotation and only replaces the translation.
+
+bakeToModel: swap
+
+cpp
+    baked.vertices = morphed;
+
+for
+
+cpp
+    baked.vertices = morphed;
+    baked.retargetJigglePivots(morphed);   // pivots follow the grown belly
+
+ShapeBakeCache::Entry: add std::vector<vbmod::Joint> bakedJoints;, and fill it in getOrBake after evaluateVerticesCpu. Without this, shared buffers get the wrong pivots per body. It costs about 1.5 KB per cached body.
+
+Also decide whether skeletonHash should ignore jiggle pivots. If it doesn't, every slider move changes it.
+
+3. The solver (new file src/sim/JiggleSolver.cpp)
+
+This is the toy's sim() ported to C++. The core step is the implicit spring that can't blow up:
+
+cpp
+// per bone, per substep h = 1/120 (max 4 substeps per frame)
+V3 e  = mulT(R, goal - p);               // error in anchor frame
+V3 v  = mulT(R, vel);
+V3 g  = mulT(R, V3{0,0,-gravity});
+float k = bone.stiffness * lerp(1.f, bone.sizeStiffMul, size) * uiStiff;
+float c = bone.damping   * uiDamp;
+v = (v + (k*e + g) * h) * (1.f / (1.f + c*h + k*h*h));   // implicit Euler
+p   += mul(R, v) * h;
+vel  = mul(R, v);
+
+for (int it = 0; it < 2; ++it)
+  for (const JiggleCapsule& cap : jiggle.capsules) {
+      V3 A = mulPoint(final[cap.joint], cap.a), B = mulPoint(final[cap.joint], cap.b);
+      V3 q = closestOnSegment(A, B, p);
+      V3 d = p - q; float L = len(d);
+      float minD = cap.radius + jiggle.particleRadius;
+      if (L < minD && L > 1e-6f) {
+          V3 n = d / L;
+          p = q + n * minD;
+          float vn = dot(vel, n); if (vn < 0) vel -= n * vn;   // kill inward velocity
+          contactN = n;
+      }
+  }
+p = clampToEllipsoid(goal, p, bone.limit * lerp(1.f, bone.sizeLimitMul, size));
+
+The squash is volume-preserving and measured at the goal, so it's steady while sitting:
+
+cpp
+float pen = max over capsules of (cap.radius + R_p - distToSegment(goal)) / R_p;
+depth += (clamp(pen, 0.f, 0.6f) - depth) * std::min(1.f, 20.f*dt);
+float sn = 1.f - depth * bone.squash, sp = 1.f / std::sqrt(sn);
+Mat3 Q = sp * (I - outer(n,n)) + sn * outer(n,n);
+final[bone.joint] = { Q * R_anchor,  p };             // overwrites the animated matrix
+
+The Fiona-specific part: her legs are cut at the thigh, so there's no calf bone. That's why JiggleCapsule stores joint-local endpoints a and b. You author the capsule against the thigh joint instead of building it from hip to knee.
+
+4. Skinning in the shader (the big renderer change)
+
+Viewport.cpp, kMorphVS: swap
+
+glsl
+layout(location = 3) in uvec2 a_joints;   // base vertex joints, packed
+
+for
+
+glsl
+layout(location = 3) in uvec4 a_joints;
+layout(location = 4) in vec4  a_weights;
+uniform samplerBuffer u_palette;          // 3 RGBA32F texels per joint
+uniform int u_useSkin;
+vec3 Row(int j, int r, vec4 p) { return vec3(dot(texelFetch(u_palette, j*3 + r), p)); }
+
+Write the skin step as SkinPoint(p, j), which builds a vec3 from three row dots, and SkinDir(d, j) with w = 0. Then, after the morph and before u_modelMat, swap
+
+glsl
+    vec3 pos    = a_pos + accumulatedPos;
+    vec3 normal = a_normal + accumulatedNrm;
+    float nlen  = length(normal);
+    normal = (nlen > 1e-6) ? normal / nlen : a_normal;
+
+for
+
+glsl
+    vec3 pos    = a_pos + accumulatedPos;                 // 1. morph (already there)
+    vec3 normal = a_normal + accumulatedNrm;
+    normal = (length(normal) > 1e-6) ? normalize(normal) : a_normal;
+    if (u_useSkin != 0) {                                  // 2. skin + jiggle
+        vec3 sp = vec3(0), sn = vec3(0);
+        for (int k = 0; k < 4; ++k) {
+            float w = a_weights[k]; if (w <= 0.0) continue;
+            int j = int(a_joints[k]);
+            sp += w * SkinPoint(pos, j);
+            sn += w * SkinDir(normal, j);
+        }
+        pos = sp; normal = normalize(sn);
+    }
+
+This order, morph then skin, is what the bake comment calls "morphs before skinning". It's the reason a grown belly doesn't explode.
+
+C++ side, in both VAO setups (m_vao and m_cpuVao): swap
+
+cpp
+glVertexAttribIPointer(3, 2, GL_UNSIGNED_SHORT, stride, (void*)offsetof(BaseVertex, joints));
+
+for
+
+cpp
+glVertexAttribIPointer(3, 4, GL_UNSIGNED_SHORT, stride, (void*)offsetof(BaseVertex, joints));
+glEnableVertexAttribArray(4);
+glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, stride, (void*)offsetof(BaseVertex, weights));
+
+Then add a m_paletteBuf/Tex pair, a SetPalette(const std::vector<float>&) that uploads 12 floats per joint, bind it to texture unit 4, and set u_palette and u_useSkin in DrawMesh.
+
+Effect: the per-frame upload is 15 joints × 48 B = 720 bytes. Morph weight upload and the CSR buffers are unchanged.
+
+--verify-gpu still holds: run it with an identity palette (u_useSkin = 0) and it should still report 0 differing channels. Add a separate skinned check that compares against a CPU skinner.
+
+5. Pipeline and editor
+
+MorphPipeline: add JiggleSolver solver; std::vector<float> palette;. In Evaluate, inside the dirty branch right after the line that builds cpuVertices, add:
+
+cpp
+model.evaluateVerticesCpu(model.vertices, targetWeights, cpuVertices, -1);
+model.retargetJigglePivots(cpuVertices);   // NEW: only when a slider moved
+solver.rebindRest(model);                  // recompute rest offsets from new pivots
+
+Add a per-frame StepJiggle(float dt) that builds final[] from a pose, runs solver.step(...), and fills palette[j] = final[j] × inverseBind[j].
+
+StudioApp.cpp near line 292: swap
+
+cpp
+    m_viewport.SetWeights(m_pipeline.targetWeights);
+
+for
+
+cpp
+    m_pipeline.StepJiggle(dt);
+    m_viewport.SetPalette(m_pipeline.palette);
+    m_viewport.SetWeights(m_pipeline.targetWeights);
+
+Pose source: the format has no animation chunk, so for the editor I'd start with test drivers: a hip-flex slider rotating thigh_L/R for sitting, a bounce slider, and a "shake" button. That's enough to see the squash and wobble. Real clips would need an ANIM chunk or glTF animation import later, and those are bigger jobs.
+
+New "Jiggle" panel in UiPanels.cpp: per-bone stiffness, damping, limit and squash sliders, capsule radius, and overlays (goal cross, particle cross, capsule rings) drawn with the same m_lineScratch approach as DrawJoints.
+
+6. The "gain weight" slider needs no format change
+
+It is a Shape target plus a controller. For Fiona I'd add a CLI verb that generates the grow delta, weighted by the same belly bone weights that drive the jiggle, so the grown area and the jiggly area always match with no seam:
+
+cpp
+// --add-grow in.vbtesx out.vbtesx --amount 3.0
+for (v : vertices) {
+    float wb = 0;                                   // total belly-bone weight
+    for (k<4) if (isBellyJoint(v.joints[k])) wb += v.weights[k];
+    if (wb <= 0) continue;
+    raw.push_back({ v, growTarget,
+        v.normal[0]*amount*wb, v.normal[1]*amount*wb, v.normal[2]*amount*wb });
+}
+model.targets.push_back({ "belly_grow", .kind = TargetKind::Shape });
+model.controllers.push_back({ "belly_size", "body", 0.f, 1.f });
+model.descriptors.push_back("d_belly_grow");
+model.rules.push_back({ descIdx, { {Fetch1, 0, controllerIdx} } });
+model.jiggle.sizeTarget = growTargetIdx;
+
+Then buildCsrFromRaw(raw). The pipeline already clamps target weights to ±4, so size can't run away. A hand-sculpted shape key from Blender also works: name it belly_grow and --import-gltf makes it a Shape target.
+
+7. Why it won't explode
+Risk	Guard
+Spring instability at large stiffness or dt	Implicit Euler, stable at any k, c, h.
+Squash around the wrong point	Pivot retarget (section 2).
+Physics tuned for the small belly	Stiffness and limits scale with size (sizeStiffMul, sizeLimitMul).
+Skin popping through thighs	Capsule collision, 2 iterations, plus smoothed depth capped at 0.6.
+Hitch or tab switch	If dt > 0.1, reset particles to their goals.
+Over-stretched triangles	Clamp the controller range, and keep the morph weights clamped.
+Normals at large squash	Fine to about 30%. Beyond that, upload the inverse-transpose.
+8. What you get
+Change	Cost	Effect
+JIGL chunk	~0.5 KB, additive	Jiggle setup travels with the model. Old tools still load it.
+Pivot retarget	O(vertices) on slider move	Growing the belly keeps squash correct.
+Cache joints	~1.5 KB per body	Shared vertex buffers stay correct.
+Skinning in the shader	720 B per frame	The editor can pose and jiggle. This is the biggest piece of work.
+Solver	microseconds per frame	Live wobble that reacts to size.
+
+Suggested order: (1) fix a_joints and add skinning, (2) JIGL chunk plus pivot retarget in the bake, (3) the solver with test drivers, (4) the grow generator, (5) the UI panel.
+
+
+
+
+
+ Add tests as you go: a JIGL round trip, "retarget leaves the rest pose unchanged", and "solver stays finite with huge k and a long dt".
+
+
+
+
+The places where that happened:
+
+isBellyJoint() in the grow generator.
+One global sizeTarget for the whole model.
+flexOffset, which is really a "sit offset" tied to the hips.
+Capsules that always apply to every bone.
+Setup values tuned by hand for one body part.
+
+To fix it, the solver should know nothing about body parts. It only knows springs, colliders, drivers and modulators, and everything else lives in data.
+
+1. The data model (replaces my earlier JiggleSetup)
+
+A driver is a single 0..1 number computed from something in the scene. A modulator says "multiply this parameter by X when the driver is 1". An offset says "move the goal by this vector, scaled by a driver".
+
+cpp
+enum class DriverKind : std::uint8_t { Constant, TargetWeight, AxisDot };
+struct Driver {
+    DriverKind   kind = DriverKind::Constant;
+    std::int32_t target = -1;             // TargetWeight: ANY morph target
+    std::int16_t jointA = -1, jointB = -1;// AxisDot: dot(axisA, axisB), e.g. spine up . thigh dir
+    std::uint8_t axisA = 2, axisB = 2;    //   which local axis of each joint
+    float in0 = 0, in1 = 1;               // remap input range -> 0..1
+};
+
+enum class Param : std::uint8_t { Stiffness, Damping, LimitScale, Squash, Radius };
+struct Modulator { Driver driver; Param param; float atOne = 1.f; };  // multiplier
+struct GoalOffset { Driver driver; float v[3]{}; };                   // anchor-frame push
+
+struct SoftPoint {                         // was JiggleBone
+    std::string  name, group;              // labels for the UI only. Code never reads them.
+    std::int16_t joint = -1, anchor = -1, mirror = -1;
+    float stiffness = 100, damping = 8, limit[3]{4,5,6}, squash = 0.6f;
+    bool  retargetPivot = true;            // pivot = weighted centroid of its own vertices
+    std::uint32_t colliderMask = ~0u;      // which colliders touch this point
+    std::vector<Modulator>  modulators;
+    std::vector<GoalOffset> offsets;
+};
+struct Collider {                          // was JiggleCapsule; a == b gives a sphere
+    std::int16_t joint = -1;
+    float a[3]{}, b[3]{}, radius = 5.f;
+};
+struct SoftSetup {
+    float gravity = 15, particleRadius = 4.5f;
+    std::vector<SoftPoint> points;
+    std::vector<Collider>  colliders;
+};
+
+The chunk has its own version number as its first u32, so new driver kinds can be added later without breaking files. The reader and writer follow the same pattern as before.
+
+2. The solver reads only that data
+
+The solver has no names or body-part logic:
+
+cpp
+float DriverValue(const Driver& d, const Ctx& c) {
+    float x = 0;
+    switch (d.kind) {
+      case DriverKind::Constant:     x = 1; break;
+      case DriverKind::TargetWeight: x = c.targetWeights[d.target]; break;
+      case DriverKind::AxisDot:      x = dot(axis(c.final[d.jointA], d.axisA),
+                                             axis(c.final[d.jointB], d.axisB)); break;
+    }
+    return clamp((x - d.in0) / (d.in1 - d.in0), 0.f, 1.f);
+}
+
+// per point, once per frame:
+float mul[5] = {1,1,1,1,1};                       // indexed by Param
+for (auto& m : p.modulators)
+    mul[(int)m.param] *= lerp(1.f, m.atOne, DriverValue(m.driver, ctx));
+V3 goal = A * restLocal;
+for (auto& o : p.offsets)
+    goal += A.rot * (V3(o.v) * DriverValue(o.driver, ctx));
+// then the same implicit spring, using p.stiffness * mul[Stiffness], etc.
+// collide only against colliders whose bit is set in p.colliderMask
+
+The old "sit offset" is now one GoalOffset whose driver is AxisDot(spine up, thigh down), remapped from -1..0 to 0..1. The old size scaling is now Modulator{ TargetWeight(belly_grow), Stiffness, 0.6 }. The solver treats them as numbers and doesn't know either one is a belly or sitting.
+
+3. Pivot retargeting and grow generation
+
+retargetJigglePivots already worked from vertex weights. It just needs to loop over every point with retargetPivot set, which no longer depends on any name.
+
+The grow generator takes joints as input instead of a hard-coded belly test:
+
+vbtesx_cli --make-inflate in.vbtesx out.vbtesx --joints a,b,c --amount 3 --name my_target
+cpp
+for (v : vertices) {
+    float w = 0;
+    for (k < 4) if (jointSet.count(v.joints[k])) w += v.weights[k];   // any joint set
+    if (w > 0) raw.push_back({ v, newTarget, n * amount * w });
+}
+
+The editor gets a button that does the same thing: select a soft-point group, then "Generate inflate target". Breast size, butt size, a cheek or a tail can each have their own target, and each drives its own points through modulators. One point can listen to several targets.
+
+4. Auto-fit instead of hand-tuning
+
+New points start with values derived from the mesh. The limits come from the extent of the vertices that point influences, measured in the anchor's frame:
+
+cpp
+SoftPoint AutoFit(const Model& m, int joint, int anchor) {
+    Box b = boundsOfVerticesWeightedTo(m, joint, anchor);     // in anchor frame
+    SoftPoint p; p.joint = joint; p.anchor = anchor;
+    for (int a = 0; a < 3; ++a) p.limit[a] = 0.35f * b.extent(a);
+    p.stiffness = 150.f / cbrt(b.volume() / refVolume);       // bigger region = softer
+    return p;
+}
+
+It gives a usable starting point rather than a finished one, and you then adjust it in the panel. I haven't tested these formulas, so treat the constants as placeholders.
+
+5. Per-character tweaks in .vbchar
+
+This is the Sims-style layer: the model holds the setup, and each character holds only multipliers.
+
+json
+"soft": {
+  "belly":  { "stiffness": 0.8, "damping": 1.1 },
+  "chest":  { "stiffness": 1.3 },
+  "belly_mid_r": { "squash": 0.5 }
+}
+
+CharacterPreset gets std::map<std::string, SoftTweak>. A key matches a group name or a point name, and the lookup is a string compare done once at load, so the solver only sees the resulting multipliers.
+
+6. One file, several body parts
+Point	Targets it follows	Offset driver	Colliders
+belly_*	belly_grow	hip flexion → pushes out	thigh L/R
+chest_*	chest_grow	none	upper arm L/R
+butt_*	butt_grow	hip flexion → flattens	thigh L/R
+
+These are only rows of data. Adding a fourth costs no code.
+
+7. What is still code, and the limits
+Still code: the physics model (one spring particle, capsule collision, volume-preserving squash) and the driver kinds. A new kind of behavior needs code.
+Not covered: hair, tails, cloth or anything that needs a chain of linked bones. That needs a point with a parentPoint link and a chain solver. It's a separate feature.
+A proof test: rename every joint to j0..jN and check the solver output is identical. That test fails if any hidden name dependence remains.
